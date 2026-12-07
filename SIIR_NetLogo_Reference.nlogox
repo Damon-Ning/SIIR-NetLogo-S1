@@ -1,0 +1,272 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<model version="NetLogo 7.0.4" snapToGrid="true">
+  <code><![CDATA[; SIIR reference implementation of Eqs. (1)-(8).
+; Newly specified implementation details are marked "Reference choice".
+
+breed [ai-nodes ai-node]
+breed [dispatchers dispatcher]
+ai-nodes-own [assigned-dispatcher unresolved]
+dispatchers-own [workload]
+
+globals [
+  case-name input-seed horizon
+  arrival-rate masking capacity deviation-weight overload-weight dependence
+  trust-setting sensitivity review-every growth-factor review-factor
+  risk-threshold reorganization-fraction workload-retention
+  review-enabled? reorganization-enabled?
+  ordered-nodes input-schedule
+  raw-units detected-units displayed recovered new-unresolved
+  deviation-pre deviation-post load-pre load-post overload-pre overload-post
+  risk-pre risk-post review-this-step? reorganized?
+]
+
+to setup-reference [case-id seed-number]
+  if not member? case-id ["A" "B" "C"] [ error "Select case A, B, or C." ]
+  if seed-number != floor seed-number or seed-number < -2147483648 or seed-number > 2147483647 [
+    error "The seed must be a signed 32-bit integer."
+  ]
+  clear-all
+  set case-name case-id
+  set input-seed seed-number
+  set horizon 1000
+  ; R1 Table 1. S_min is not invoked in these fixed-sensitivity cases.
+  set arrival-rate 0.50
+  set masking 0.85
+  set capacity 100
+  set deviation-weight 1
+  set overload-weight 2
+  set dependence 0.80
+  set trust-setting 0.90
+  set review-every 50
+  set growth-factor 1.02
+  set review-factor 0.80
+  set risk-threshold 8000
+  set reorganization-fraction 0.10
+
+  ; Reference choices: allocation, load retention, and scenario switches.
+  set workload-retention 0.90
+  set sensitivity ifelse-value (case-name = "A") [0.08] [0.15]
+  set review-enabled? (case-name != "A")
+  set reorganization-enabled? (case-name = "C")
+
+  create-dispatchers 5 [
+    set shape "default"
+    set color orange
+    setxy (2 * who) 11
+    set workload 0
+  ]
+  let dispatcher-order sort dispatchers
+  create-ai-nodes 100 [
+    let node-index who - count dispatchers
+    set shape "default"
+    set color blue
+    setxy (node-index mod 10) (floor (node-index / 10))
+    set assigned-dispatcher item (node-index mod length dispatcher-order) dispatcher-order
+    set unresolved 0
+  ]
+  set ordered-nodes sort ai-nodes
+  set review-this-step? false
+  set reorganized? false
+
+  ; Reference choice: independent Poisson counts per node and tick.
+  ; Each unit gets a paired detection draw, before any scenario update.
+  random-seed input-seed
+  set input-schedule n-values horizon [
+    n-values (length ordered-nodes) [
+      n-values (random-poisson arrival-rate) [ random-float 1 ]
+    ]
+  ]
+  reset-ticks
+end
+
+to go
+  if ticks >= horizon [ stop ]
+  let step-number ticks + 1
+  set review-this-step? (review-enabled? and (step-number mod review-every = 0))
+  let local-factor ifelse-value review-this-step? [review-factor] [growth-factor]
+  let probability sensitivity * (1 - dependence * trust-setting)  ; Eqs. (2), (6)
+  let event-draws item ticks input-schedule
+
+  ; Reference choice: retain 90% of the prior load, then add handled mass.
+  ask dispatchers [ set workload workload-retention * workload ]
+  set raw-units 0
+  set detected-units 0
+  set displayed 0
+  set recovered 0
+  set new-unresolved 0
+  (foreach ordered-nodes event-draws [ [node draws] ->
+    let raw length draws
+    let detected length filter [draw -> draw < probability] draws
+    let shown raw * (1 - masking)                                  ; Eq. (1)
+    let found detected * masking
+    let missed (raw - detected) * masking
+    set raw-units raw-units + raw
+    set detected-units detected-units + detected
+    set displayed displayed + shown
+    set recovered recovered + found
+    set new-unresolved new-unresolved + missed
+    ask node [
+      ; Reference choice: add the new deviation before applying Eq. (7).
+      set unresolved (unresolved + missed) * local-factor           ; Eq. (7)
+      ask assigned-dispatcher [ set workload workload + shown + found ]
+    ]
+  ])
+
+  set deviation-pre sum map [node -> [unresolved] of node] ordered-nodes ; Eq. (3)
+  set load-pre sum map [recipient -> [workload] of recipient] sort dispatchers
+  set overload-pre overload-at load-pre                           ; Eq. (4)
+  set risk-pre deviation-weight * deviation-pre + overload-weight * overload-pre
+  set reorganized? reorganization-enabled? and (risk-pre > risk-threshold)
+  if reorganized? [
+    ; Eq. (8): reset each dispatcher load and scale all node deviations.
+    ask dispatchers [ set workload 0 ]
+    ask ai-nodes [ set unresolved unresolved * (1 - reorganization-fraction) ]
+  ]
+  set deviation-post sum map [node -> [unresolved] of node] ordered-nodes
+  set load-post sum map [recipient -> [workload] of recipient] sort dispatchers
+  set overload-post overload-at load-post
+  set risk-post deviation-weight * deviation-post + overload-weight * overload-post
+  tick
+end
+
+to-report overload-at [load-value]
+  report (max (list 0 (load-value - capacity))) ^ 2
+end
+
+to export-reference-run [case-id seed-number filename]
+  if file-exists? filename [ error (word "File already exists: " filename) ]
+  setup-reference case-id seed-number
+  file-open filename
+  file-print "scenario,seed,tick,raw_units,detected_units,displayed,recovered,new_unresolved,review,deviation_pre,load_pre,overload_pre,risk_pre,reorganization,deviation_post,load_post,overload_post,risk_post"
+  repeat horizon [
+    go
+    let review-flag ifelse-value review-this-step? [1] [0]
+    let reorganization-flag ifelse-value reorganized? [1] [0]
+    let fields (list case-name input-seed ticks raw-units detected-units displayed recovered
+      new-unresolved review-flag deviation-pre load-pre overload-pre risk-pre
+      reorganization-flag deviation-post load-post overload-post risk-post)
+    file-print reduce [[left-value right-value] -> (word left-value "," right-value)] fields
+  ]
+  file-close
+end
+
+to run-reference-set
+  foreach ["A" "B" "C"] [case-id ->
+    if file-exists? (word "reference-" case-id ".csv") [
+      error "The reference CSVs already exist. Choose a new working directory."
+    ]
+  ]
+  foreach ["A" "B" "C"] [case-id ->
+    export-reference-run case-id 20261202 (word "reference-" case-id ".csv")
+  ]
+end
+
+
+to run-sensitivity
+  let filename "sensitivity-runs.csv"
+  if file-exists? filename [ error "Choose a directory without sensitivity-runs.csv." ]
+  ; Each row is label, masking rate, growth factor, review interval, and workload retention.
+  let settings [
+    ["reference" 0.85 1.02 50 0.90]
+    ["mask-low" 0.80 1.02 50 0.90]
+    ["mask-high" 0.90 1.02 50 0.90]
+    ["growth-low" 0.85 1.01 50 0.90]
+    ["growth-high" 0.85 1.03 50 0.90]
+    ["interval-low" 0.85 1.02 40 0.90]
+    ["interval-high" 0.85 1.02 60 0.90]
+    ["retention-low" 0.85 1.02 50 0.85]
+    ["retention-high" 0.85 1.02 50 0.95]
+  ]
+  file-open filename
+  file-print "setting,seed,scenario,masking,growth,review_interval,retention,steps,cumulative_risk,interventions,total_raw_units"
+  foreach settings [ config ->
+    foreach (range 20261202 20261222) [ seed-number ->
+      foreach ["A" "B" "C"] [ case-id ->
+        setup-reference case-id seed-number
+        set masking item 1 config
+        set growth-factor item 2 config
+        set review-every item 3 config
+        set workload-retention item 4 config
+        let cumulative 0
+        let interventions 0
+        let raw-total 0
+        repeat horizon [
+          go
+          set cumulative cumulative + risk-post
+          set raw-total raw-total + raw-units
+          if reorganized? [ set interventions interventions + 1 ]
+        ]
+        let fields (list (first config) seed-number case-id masking growth-factor
+          review-every workload-retention ticks cumulative interventions raw-total)
+        file-open filename
+        file-print reduce [[left-value right-value] -> (word left-value "," right-value)] fields
+        file-flush
+      ]
+    ]
+  ]
+  file-close
+end
+]]></code>
+  <widgets>
+    <view x="310" y="10" width="280" height="336" patchSize="28.0" frameRate="30.0" showTickCounter="true" fontSize="13" tickCounterLabel="ticks" updateMode="1" wrappingAllowedX="false" wrappingAllowedY="false" minPxcor="0" maxPxcor="9" minPycor="0" maxPycor="11"/>
+    <button x="10" y="10" width="90" height="40" display="Setup A" kind="Observer" disableUntilTicks="false" forever="false">setup-reference "A" 20261202</button>
+    <button x="105" y="10" width="90" height="40" display="Setup B" kind="Observer" disableUntilTicks="false" forever="false">setup-reference "B" 20261202</button>
+    <button x="200" y="10" width="90" height="40" display="Setup C" kind="Observer" disableUntilTicks="false" forever="false">setup-reference "C" 20261202</button>
+    <button x="10" y="65" width="90" height="40" display="Go" kind="Observer" disableUntilTicks="true" forever="true">go</button>
+  </widgets>
+  <info><![CDATA[## SIIR reference model
+
+This model implements the stated equations in the smart-mine dispatching example with
+explicit reference assumptions. It generates the example traces and paired sensitivity runs in S1.
+
+Choose Setup A, B or C, then Go. The five orange turtles are dispatchers and the
+100 blue turtles are AI information nodes. Their layout illustrates the agent
+counts and has no effect on the calculations.
+
+For the three matched reference runs, set the working directory to an existing
+empty folder in the observer Command Center and run `run-reference-set`. See
+README for the commands, assumptions and trace column definitions.]]></info>
+  <turtleShapes><shape name="default" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="5"/>
+        <point x="40" y="250"/>
+        <point x="150" y="205"/>
+        <point x="260" y="250"/>
+      </polygon>
+    </shape>
+    </turtleShapes>
+  <linkShapes><shape name="default" curviness="0.0">
+      <lines>
+        <line x="-0.2" visible="false">
+          <dash value="0.0"/>
+          <dash value="1.0"/>
+        </line>
+        <line x="0.0" visible="true">
+          <dash value="1.0"/>
+          <dash value="0.0"/>
+        </line>
+        <line x="0.2" visible="false">
+          <dash value="0.0"/>
+          <dash value="1.0"/>
+        </line>
+      </lines>
+      <indicator>
+        <shape name="link direction" rotatable="true" editableColorIndex="0">
+          <line endX="90" startY="150" marked="true" color="-1920102913" endY="180" startX="150"/>
+          <line endX="210" startY="150" marked="true" color="-1920102913" endY="180" startX="150"/>
+        </shape>
+      </indicator>
+    </shape>
+  </linkShapes>
+  <experiments>
+    <experiment name="Export matched reference traces" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="1">
+      <setup>run-reference-set</setup>
+      <go>stop</go>
+      <metrics>
+        <metric>ticks</metric>
+      </metrics>
+    </experiment>
+  <experiment name="Run paired sensitivity" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="1"><setup>run-sensitivity</setup><go>stop</go><metrics><metric>ticks</metric></metrics></experiment></experiments>
+  <previewCommands>setup-reference "C" 20261202
+repeat 100 [ go ]</previewCommands>
+</model>
